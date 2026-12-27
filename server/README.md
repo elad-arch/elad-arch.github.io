@@ -24,7 +24,7 @@
    cp env.example .env && chmod 600 .env
    ```
 2. ב-Tailscale (Settings ← Keys) יוצרים מפתח חד-פעמי (לא Reusable), ומזינים אותו ב-`.env` בשורה `TS_AUTHKEY`.
-3. מזינים ב-`.env` את `JSONBIN_MASTER_KEY` ואת `JSONBIN_BIN_ID`, אותם ערכים כמו ב-Vercel (אם Vercel לא מציג אותם, הם נמצאים בחשבון ב-jsonbin.io). חובה: בלעדיהם אי אפשר להיכנס במכשיר חדש, כי הנתונים נטענים מהגיבוי.
+3. מזינים ב-`.env` את `JSONBIN_MASTER_KEY` ואת `JSONBIN_BIN_ID`, אותם ערכים כמו ב-Vercel (אם Vercel לא מציג אותם, הם נמצאים בחשבון ב-jsonbin.io). חובה: בלעדיהם אי אפשר להיכנס במכשיר חדש, כי הנתונים נטענים מהגיבוי. את `JSONBIN_MASTER_KEY` כותבים בין גרשיים בודדים (`'...'`), כי יש בו סימני `$` ש-Docker היה משנה.
 4. מפעילים:
    ```
    docker compose up -d --build
