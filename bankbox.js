@@ -2,7 +2,7 @@
 //
 // עקרונות:
 // - שום דבר לא משתנה בלי אישור: הסנכרון רק מציע עדכונים, והמשתמש בוחר מה להחיל.
-// - רק החודש הנוכחי (של היום). חודשים שעברו וחודשים עתידיים לא מושפעים.
+// - עו"ש וסימון "עבר בבנק": רק בחודש הנוכחי (של היום). חיובי אשראי צפויים: בחודש שבו החיוב יורד. חודשים שעברו לא מושפעים.
 // - הכל נשאר ידני: אפשר לשנות כל ערך גם אחרי עדכון מהבנק.
 //
 // API: GET {baseUrl}/api/mazpen/v1/summary?since=YYYY-MM-DD, עם Authorization: Bearer <token>.
@@ -194,6 +194,96 @@ function amountsClose(a, b) {
     return Math.abs(Math.abs(a) - Math.abs(b)) <= Math.max(1, Math.abs(b) * 0.03);
 }
 
+// המצפן מנהל שקלים בלבד. סכומים במטבע אחר לא נכנסים לחישוב.
+function isShekel(item) {
+    return !item.currency || item.currency === 'ILS';
+}
+
+function daysBetween(fromKey, toKey) {
+    return Math.round((Date.parse(toKey) - Date.parse(fromKey)) / (24 * 60 * 60 * 1000));
+}
+
+// ---------- חיובי אשראי: רגיל ומיידי ----------
+// חברת האשראי מחייבת חלק מהעסקאות מיד, בתאריך נפרד מהחיוב החודשי (BankBox: kind = 'immediate').
+// החיוב הרגיל שייך לשורת הכרטיס. חיוב מיידי הוא שורה חד-פעמית נפרדת (bankImmediate).
+
+function regularChargesOf(card) {
+    return (card.upcomingCharges || []).filter(c => typeof c.date === 'string' && c.kind !== 'immediate');
+}
+
+// חיובים מיידיים של כרטיס: צפויים, וגם כאלה שכבר ירדו החודש (לפי תאריך החיוב של תנועות הכרטיס)
+function immediateChargesOf(card, transactions, monthKey) {
+    const upcoming = (card.upcomingCharges || []).filter(c => typeof c.date === 'string');
+    const charges = upcoming.filter(c => c.kind === 'immediate').map(c => ({ date: c.date, amount: c.amount, upcoming: true }));
+    if (card.regularChargeDay) {
+        const past = {};
+        transactions.forEach(t => {
+            const date = t.processedDate;
+            if (t.kind !== 'card' || t.accountId !== card.id || t.status !== 'completed' || !isShekel(t)) return;
+            if (typeof date !== 'string' || date.slice(0, 7) !== monthKey || bankDay(date) === card.regularChargeDay) return;
+            if (upcoming.some(c => c.date === date)) return;
+            past[date] = (past[date] || 0) - t.amount;
+        });
+        Object.keys(past).forEach(date => charges.push({ date, amount: past[date], upcoming: false }));
+    }
+    return charges.map(c => ({ ...c, amount: safeCalc(c.amount), cardId: card.id, provider: card.provider }));
+}
+
+// מחזיר פונקציה: לאיזה חיוב מיידי ({ provider, date }) שייכת שורת חיוב בעו"ש, או null אם זה לא חיוב מיידי
+function immediateSettlementFinder(cards, immediates) {
+    const isRegularDate = (provider, date) => cards.some(card => card.provider === provider
+        && (card.regularChargeDay === bankDay(date) || regularChargesOf(card).some(c => c.date === date)));
+    const groups = [];
+    immediates.forEach(c => {
+        let group = groups.find(g => g.provider === c.provider && g.date === c.date);
+        if (!group) groups.push(group = { provider: c.provider, date: c.date, total: 0, parts: [] });
+        group.total += c.amount;
+        group.parts.push(c.amount);
+    });
+    return tx => {
+        const provider = settlementProviderOf(tx);
+        const same = groups.filter(g => g.provider === provider);
+        // לפי סכום (של כל הכרטיסים יחד או של כרטיס אחד). בבנק זה יכול להופיע כמה ימים אחרי, למשל אחרי שבת
+        const byAmount = same.find(g => {
+            const delay = daysBetween(g.date, tx.date);
+            return delay >= 0 && delay <= 4 && [g.total, ...g.parts].some(amount => Math.abs(Math.abs(tx.amount) - amount) <= 1);
+        });
+        if (byAmount) return byAmount;
+        if (isStandingOrder(tx) || isRegularDate(provider, tx.date)) return null;
+        return same.find(g => g.date === tx.date) || null;
+    };
+}
+
+// מתאים שורות חיוב בעו"ש לשורות כרטיס. שורה אחת בבנק יכולה לכסות כמה כרטיסים של אותה חברה.
+// entries: [{ row, expectedFor(tx) }] - הסכום הצפוי, או null אם החיוב לא יכול להיות של השורה.
+function matchCardSettlements(entries, settlements) {
+    const matches = [];
+    let rowsLeft = [...entries];
+    let txLeft = [...settlements];
+    for (;;) {
+        let best = null;
+        txLeft.forEach(tx => {
+            const options = rowsLeft.map(entry => ({ entry, expected: entry.expectedFor(tx) })).filter(o => o.expected !== null).slice(0, 8);
+            for (let mask = 1; mask < (1 << options.length); mask++) {
+                const chosen = options.filter((o, i) => mask & (1 << i));
+                const expected = chosen.reduce((sum, o) => sum + o.expected, 0);
+                const diff = Math.abs(Math.abs(tx.amount) - expected);
+                const close = amountsClose(tx.amount, expected);
+                // הוראת קבע ("הרשאה") נחשבת חיוב של הכרטיס רק אם הסכום שלה כמעט זהה לצפוי
+                if (isStandingOrder(tx) && !(expected && close)) continue;
+                // קודם סכום מדויק, אחר כך כרטיס אחד בסכום קרוב, ואחר כך הצירוף הקרוב ביותר
+                const rank = [diff <= 0.05 ? 0 : (chosen.length === 1 && close ? 1 : 2), diff, chosen.length];
+                const firstDifference = best ? rank.map((value, i) => value - best.rank[i]).find(d => d !== 0) : -1;
+                if (firstDifference < 0) best = { rank, tx, entries: chosen.map(o => o.entry) };
+            }
+        });
+        if (!best) return matches;
+        best.entries.forEach(({ row }) => matches.push({ row, tx: best.tx, shared: best.entries.length > 1 }));
+        rowsLeft = rowsLeft.filter(entry => !best.entries.includes(entry));
+        txLeft = txLeft.filter(tx => tx !== best.tx);
+    }
+}
+
 function bankDay(dateKey) {
     return parseInt(String(dateKey).slice(8, 10), 10);
 }
@@ -211,11 +301,14 @@ function buildBankProposals(summary) {
 
     const inMonth = dateKey => typeof dateKey === 'string' && dateKey.slice(0, 7) === monthKey;
     const proposals = [];
+    const notes = [];
     const transactions = summary.transactions || [];
     const cards = summary.cards || [];
 
     // 1. עו"ש
-    const accounts = (summary.accounts || []).filter(a => typeof a.balance === 'number');
+    const withBalance = (summary.accounts || []).filter(a => typeof a.balance === 'number');
+    const accounts = withBalance.filter(isShekel);
+    if (accounts.length < withBalance.length) notes.push('חשבון במטבע חוץ לא נכלל בעו״ש.');
     if (accounts.length > 0) {
         const total = safeCalc(accounts.reduce((sum, a) => sum + a.balance, 0));
         const current = safeCalc(month.balance || 0);
@@ -226,68 +319,99 @@ function buildBankProposals(summary) {
     }
 
     // 2. כרטיסי אשראי (שורות שמשויכות לכרטיס ב-BankBox)
-    const settlements = transactions.filter(t => t.kind === 'bank' && t.isCardSettlement && t.status === 'completed' && inMonth(t.date) && t.amount);
-    const usedSettlements = new Set();
-    (month.expenses || []).filter(row => row.type === 'variable' && Array.isArray(row.bankCardIds) && row.bankCardIds.length > 0).forEach(row => {
-        const linked = cards.filter(card => row.bankCardIds.includes(card.id));
-        if (linked.length === 0) return;
-        const charges = [];
-        linked.forEach(card => (card.upcomingCharges || []).forEach(c => { if (inMonth(c.date)) charges.push(c); }));
-        const providers = [...new Set(linked.map(card => card.provider))];
-        const chargeDates = charges.map(c => c.date);
-        const chargesOn = date => charges.filter(c => c.date === date).reduce((sum, c) => sum + c.amount, 0);
+    const expenses = month.expenses || [];
+    const linkedRows = expenses.filter(row => row.type === 'variable' && Array.isArray(row.bankCardIds) && row.bankCardIds.length > 0)
+        .map(row => ({ row, linked: cards.filter(card => row.bankCardIds.includes(card.id)) }))
+        .filter(({ linked }) => linked.length > 0);
+    const immediates = cards.flatMap(card => immediateChargesOf(card, transactions, monthKey));
 
-        // מועמדים: חיובי אשראי של אותה חברה, באותו תאריך כמו החיוב הצפוי (אם יש החודש)
-        const candidates = settlements.filter(s => !usedSettlements.has(s.id)
-            && providers.includes(settlementProviderOf(s))
-            && (chargeDates.length === 0 || chargeDates.includes(s.date)))
-            .map(s => ({ s, expected: chargeDates.length ? chargesOn(s.date) : row.amount }))
-            // הוראת קבע ("הרשאה") נחשבת חיוב של הכרטיס רק אם הסכום שלה כמעט זהה לצפוי
-            .filter(c => !isStandingOrder(c.s) || (c.expected && amountsClose(c.s.amount, c.expected)))
-            .sort((a, b) => Math.abs(Math.abs(a.s.amount) - (a.expected || 0)) - Math.abs(Math.abs(b.s.amount) - (b.expected || 0)));
-        const settlement = candidates.length ? candidates[0].s : null;
+    // 2א. חיובי אשראי שכבר ירדו מהעו"ש. תנועה שכבר סימנה שורה לא מוצעת שוב לשורה אחרת.
+    const transactionIds = new Set(transactions.map(t => t.id));
+    const usedTx = new Set([...(month.income || []), ...expenses].map(t => t.bankPassed && t.bankPassed.txId).filter(id => transactionIds.has(id)));
+    const settlements = transactions.filter(t => t.kind === 'bank' && t.isCardSettlement && t.status === 'completed'
+        && inMonth(t.date) && t.amount < 0 && isShekel(t) && !usedTx.has(t.id));
+    const findImmediate = immediateSettlementFinder(cards, immediates);
+    const immediateSettlements = settlements.map(tx => ({ tx, charge: findImmediate(tx) })).filter(x => x.charge);
+    immediateSettlements.forEach(({ tx }) => usedTx.add(tx.id));
 
-        if (settlement) {
-            usedSettlements.add(settlement.id);
-            // החיוב כבר ירד מהעו"ש החודש: להפסיק לספור את השורה, כדי שלא תיספר פעמיים
-            if (row.checked) proposals.push({ key: `pass:${row.id}`, kind: 'pass', list: 'expenses', rowId: row.id, tx: settlement, card: true, standing: isStandingOrder(settlement) });
-        }
+    const entries = linkedRows.filter(({ row }) => !(row.bankPassed && usedTx.has(row.bankPassed.txId))).map(({ row, linked }) => {
+        const charges = linked.flatMap(regularChargesOf).filter(c => inMonth(c.date));
+        return {
+            row,
+            expectedFor: tx => {
+                if (!linked.some(card => card.provider === settlementProviderOf(tx))) return null;
+                if (charges.length === 0) return row.amount;
+                // תאריך החיוב ידוע: רק חיוב באותו תאריך
+                const onDate = charges.filter(c => c.date === tx.date);
+                return onDate.length ? onDate.reduce((sum, c) => sum + c.amount, 0) : null;
+            }
+        };
+    });
+    // החיוב כבר ירד מהעו"ש החודש: להפסיק לספור את השורה, כדי שלא תיספר פעמיים
+    const cardPasses = matchCardSettlements(entries, settlements.filter(tx => !usedTx.has(tx.id)));
+    cardPasses.forEach(({ tx }) => usedTx.add(tx.id));
+    linkedRows.forEach(({ row }) => {
+        const match = row.checked && cardPasses.find(m => m.row === row);
+        if (match) proposals.push({ key: `pass:${row.id}`, kind: 'pass', list: 'expenses', rowId: row.id, tx: match.tx, card: true, standing: isStandingOrder(match.tx), shared: match.shared });
     });
 
-    // 2ב. סכום החיוב הקרוב של כל כרטיס - בחודש שבו החיוב יורד (למשל חיוב ב-1/12 נכנס לדצמבר).
+    // שורות של חיוב מיידי שהחיוב שלהן כבר ירד
+    let immediateLeft = [...immediateSettlements];
+    expenses.filter(row => row.bankImmediate && row.checked).forEach(row => {
+        const card = cards.find(c => c.id === row.bankImmediate.cardId);
+        const distance = tx => Math.abs(Math.abs(tx.amount) - row.amount);
+        const match = card && immediateLeft.filter(({ charge }) => charge.provider === card.provider && charge.date === row.bankImmediate.date)
+            .sort((x, y) => distance(x.tx) - distance(y.tx))[0];
+        if (!match) return;
+        if (distance(match.tx) <= 1) immediateLeft = immediateLeft.filter(x => x !== match); // חיוב של הכרטיס הזה בלבד
+        proposals.push({ key: `pass:${row.id}`, kind: 'pass', list: 'expenses', rowId: row.id, tx: match.tx, card: true, shared: distance(match.tx) > 1 });
+    });
+
+    // 2ב. חיובים צפויים - בחודש שבו החיוב יורד (למשל חיוב ב-1/12 נכנס לדצמבר).
     // שורה שכבר לא פעילה באותו חודש (החיוב כבר ירד / סומן ידנית) לא מקבלת הצעה.
-    const linkedRows = (month.expenses || []).filter(row => row.type === 'variable' && Array.isArray(row.bankCardIds) && row.bankCardIds.length > 0);
     const missingMonths = new Set();
-    linkedRows.forEach(row => {
-        const linked = cards.filter(card => row.bankCardIds.includes(card.id));
+    const proposeAmount = (targetKey, targetRow, total, date, estimated) => {
+        const amount = Math.max(0, total); // זיכוי גדול מהקניות: אין חיוב
+        if (!targetRow || !targetRow.checked || amount === safeCalc(targetRow.amount)) return;
+        proposals.push({
+            key: `card:${targetKey}:${targetRow.id}`, kind: 'card-amount', monthKey: targetKey, rowId: targetRow.id,
+            from: targetRow.amount, to: amount, date, estimated, credit: Math.max(0, -total)
+        });
+    };
+    linkedRows.forEach(({ row, linked }) => {
+        const estimated = linked.some(card => card.estimated);
         const byMonth = {};
-        linked.forEach(card => (card.upcomingCharges || []).forEach(c => {
-            if (typeof c.date !== 'string' || c.date.slice(0, 7) < monthKey) return;
+        linked.flatMap(regularChargesOf).filter(c => c.date.slice(0, 7) >= monthKey).forEach(c => {
             (byMonth[c.date.slice(0, 7)] = byMonth[c.date.slice(0, 7)] || []).push(c);
-        }));
+        });
         Object.keys(byMonth).sort().forEach(targetKey => {
             const target = allData[targetKey];
             if (!target) { missingMonths.add(targetKey); return; }
-            if (isLockedMonth(targetKey)) return;
-            const targetRow = findCardRowInMonth(target, row);
-            if (!targetRow || !targetRow.checked) return;
             const charges = byMonth[targetKey];
-            const amount = safeCalc(charges.reduce((sum, c) => sum + c.amount, 0));
-            if (amount === safeCalc(targetRow.amount)) return;
+            proposeAmount(targetKey, findCardRowInMonth(target, row), safeCalc(charges.reduce((sum, c) => sum + c.amount, 0)), charges.map(c => c.date).sort()[0], estimated);
+        });
+
+        immediates.filter(c => c.upcoming && linked.some(card => card.id === c.cardId) && c.date.slice(0, 7) >= monthKey).forEach(c => {
+            const targetKey = c.date.slice(0, 7);
+            const target = allData[targetKey];
+            if (!target) { missingMonths.add(targetKey); return; }
+            const existing = (target.expenses || []).find(t => t.bankImmediate && t.bankImmediate.cardId === c.cardId && t.bankImmediate.date === c.date);
+            if (existing) { proposeAmount(targetKey, existing, c.amount, c.date, estimated); return; }
+            // כבר ירד היום מהעו"ש - אין מה להוסיף
+            if (c.amount <= 0 || immediateSettlements.some(({ charge }) => charge.provider === c.provider && charge.date === c.date)) return;
             proposals.push({
-                key: `card:${targetKey}:${targetRow.id}`, kind: 'card-amount', monthKey: targetKey, rowId: targetRow.id,
-                from: targetRow.amount, to: amount, date: charges.map(c => c.date).sort()[0],
-                estimated: linked.some(card => card.estimated)
+                key: `immediate:${c.cardId}:${c.date}`, kind: 'immediate', monthKey: targetKey, cardId: c.cardId,
+                description: `חיוב מיידי · ${row.description}`, to: c.amount, date: c.date, estimated
             });
         });
     });
-    const notes = [...missingMonths].sort().map(key => `יש חיוב אשראי צפוי ב${getMonthName(key)}, אבל החודש הזה עוד לא נוצר במצפן. אחרי שתיצור אותו, הסכום יוצע כאן.`);
+    [...missingMonths].sort().forEach(key => notes.push(`יש חיוב אשראי צפוי ב${getMonthName(key)}, אבל החודש הזה עוד לא נוצר במצפן. אחרי שתיצור אותו, הסכום יוצע כאן.`));
 
     // 3. תנועות מתוכננות שכבר עברו בבנק
     const bankTx = transactions
         // הוראות קבע לחברת אשראי ("הרשאה") שלא שויכו לכרטיס מותאמות כמו כל תנועה אחרת (למשל להחזר הלוואה)
-        .filter(t => t.kind === 'bank' && t.status === 'completed' && inMonth(t.date) && t.amount
-            && (!t.isCardSettlement || (isStandingOrder(t) && !usedSettlements.has(t.id))))
+        .filter(t => t.kind === 'bank' && t.status === 'completed' && inMonth(t.date) && t.amount && isShekel(t)
+            && !usedTx.has(t.id) && (!t.isCardSettlement || isStandingOrder(t)))
         .sort((a, b) => a.date.localeCompare(b.date));
     const usedItems = new Set();
     bankTx.forEach(tx => {
@@ -296,7 +420,7 @@ function buildBankProposals(summary) {
         const text = normalizeBankText(tx.description);
         let best = null;
         (month[listKey] || []).forEach(item => {
-            if (!item.checked || item.bankPassed || item.type === 'variable' || usedItems.has(item.id)) return;
+            if (!item.checked || item.bankPassed || item.type === 'variable' || item.bankImmediate || usedItems.has(item.id)) return;
             const learned = !!item.bankMatchPattern && text.includes(item.bankMatchPattern);
             const diff = Math.abs(amount - item.amount);
             const closeAmount = diff <= Math.max(1, item.amount * 0.03);
@@ -354,6 +478,17 @@ function applyBankProposals(keys) {
                 row.amount = p.to;
                 row.bankEstimate = { date: p.date, at: bankbox.summary.generatedAt };
             }
+        } else if (p.kind === 'immediate') {
+            const target = allData[p.monthKey];
+            if (!target) return;
+            if (!target.expenses) target.expenses = [];
+            target.expenses.push({
+                id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+                description: p.description, amount: p.to, type: 'onetime',
+                recurrence: { isRecurring: false, dayOfMonth: null }, tags: [], checked: true,
+                bankImmediate: { cardId: p.cardId, date: p.date },
+                bankEstimate: { date: p.date, at: bankbox.summary.generatedAt }
+            });
         } else if (p.kind === 'pass') {
             const row = find(p.list, p.rowId);
             if (row) {
@@ -384,6 +519,16 @@ function formatBankDate(dateKey) {
     return `${d}/${m}`;
 }
 
+// מתי עודכנו נתוני הבנק בפועל, ואילו חיבורים נכשלו. lastScrapeAt הוא זמן הניסיון האחרון, גם אם נכשל.
+function bankDataStatus(summary) {
+    const sources = summary.sources || [];
+    const bankTimes = sources.filter(s => s.kind === 'bank').map(s => s.lastSuccessAt);
+    const at = bankTimes.length ? (bankTimes.every(Boolean) ? [...bankTimes].sort()[0] : null) : summary.lastScrapeAt;
+    const failed = [...new Set(sources.filter(s => !s.ok).map(s => BANK_PROVIDER_NAMES[s.provider] || s.provider))];
+    const warning = failed.length ? ` (לא עודכן: ${failed.join(', ')})` : (summary.lastScrapeStatus === 'ok' ? '' : ' (חלקי)');
+    return `${at ? `נתוני בנק מ-${formatBankTime(at)}` : 'אין עדיין נתוני בנק'}${warning}`;
+}
+
 function renderBankStatus() {
     const line = document.getElementById('bankStatusLine');
     const banner = document.getElementById('bankUpdatesBanner');
@@ -402,7 +547,7 @@ function renderBankStatus() {
     let text;
     if (bankbox.fetching) text = 'BankBox · מסנכרן…';
     else if (bankbox.error) text = `BankBox · ${bankbox.error === 'network' ? 'אין חיבור' : 'שגיאה'}`;
-    else if (bankbox.summary) text = `BankBox · נתוני בנק מ-${formatBankTime(bankbox.summary.lastScrapeAt)}${bankbox.summary.lastScrapeStatus === 'ok' ? '' : ' (חלקי)'}`;
+    else if (bankbox.summary) text = `BankBox · ${bankDataStatus(bankbox.summary)}`;
     else text = 'BankBox · עוד לא סונכרן';
     line.textContent = text;
     line.dataset.state = bankbox.error ? 'error' : 'ok';
@@ -429,13 +574,20 @@ function describeProposal(p) {
         const target = allData[p.monthKey] || month;
         const cardRow = (target.expenses || []).find(t => t.id === p.rowId);
         const title = `${cardRow ? cardRow.description : ''}${p.monthKey && p.monthKey !== getCurrentMonthKey() ? ` · ${getMonthName(p.monthKey)}` : ''}`;
-        return { title, detail: `${formatMoney(p.from)} ← ${formatMoney(p.to)}`, note: `חיוב צפוי ב-${formatBankDate(p.date)}${p.estimated ? ' · הערכה לפי התנועות בכרטיס' : ''}` };
+        return { title, detail: `${formatMoney(p.from)} ← ${formatMoney(p.to)}`, note: `חיוב צפוי ב-${formatBankDate(p.date)}${p.estimated ? ' · הערכה לפי התנועות בכרטיס' : ''}${p.credit ? ` · צפוי זיכוי של ${formatMoney(p.credit)}` : ''}` };
+    }
+    if (p.kind === 'immediate') {
+        return {
+            title: `${p.description}${p.monthKey !== getCurrentMonthKey() ? ` · ${getMonthName(p.monthKey)}` : ''}`,
+            detail: `הוצאה חדשה: ${formatMoney(p.to)}`,
+            note: `יורד בנפרד מהחיוב החודשי, ב-${formatBankDate(p.date)} · תתווסף שורה חד-פעמית`
+        };
     }
     const verb = p.tx.amount > 0 ? 'נכנס' : 'ירד';
     return {
         title: name,
         detail: `${verb} בבנק ${formatMoney(Math.abs(p.tx.amount))} ב-${formatBankDate(p.tx.date)}`,
-        note: `"${p.tx.description}"${p.card ? ' · חיוב כרטיס אשראי' : ''}${p.standing ? ' (הוראת קבע – כדאי לוודא)' : ''} · יסומן כ"עבר בבנק" ולא ייספר שוב`
+        note: `"${p.tx.description}"${p.card ? ' · חיוב כרטיס אשראי' : ''}${p.shared ? ' (שורה אחת לכמה כרטיסים)' : ''}${p.standing ? ' (הוראת קבע – כדאי לוודא)' : ''} · יסומן כ"עבר בבנק" ולא ייספר שוב`
     };
 }
 
@@ -448,7 +600,7 @@ function openBankReview() {
     const container = document.getElementById('bankReviewList');
     const groups = [
         { title: 'עו״ש', kinds: ['balance'] },
-        { title: 'כרטיסי אשראי', kinds: ['card-amount'] },
+        { title: 'כרטיסי אשראי', kinds: ['card-amount', 'immediate'] },
         { title: 'עבר בבנק', kinds: ['pass'] }
     ];
     container.innerHTML = bankbox.note ? `<p class="bank-hint">${sanitizeHTML(bankbox.note)}</p>` : '';
