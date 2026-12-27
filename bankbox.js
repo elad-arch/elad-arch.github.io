@@ -175,7 +175,12 @@ function textHasWord(text, word) {
 }
 
 function findProvider(text, table) {
-    return Object.keys(table).find(provider => table[provider].some(word => textHasWord(text, word))) || null;
+    // המילה הארוכה קובעת: "אמקס" הוא אמריקן אקספרס, למרות ש"מקס" נמצא בתוכו
+    let best = null;
+    Object.keys(table).forEach(provider => table[provider].forEach(word => {
+        if (textHasWord(text, word) && (!best || word.length > best.word.length)) best = { provider, word };
+    }));
+    return best && best.provider;
 }
 
 // לאיזו חברת אשראי שייך חיוב בעו"ש
@@ -201,6 +206,119 @@ function isShekel(item) {
 
 function daysBetween(fromKey, toKey) {
     return Math.round((Date.parse(toKey) - Date.parse(fromKey)) / (24 * 60 * 60 * 1000));
+}
+
+// ---------- שיוך כרטיסים לשורות ----------
+// השיוך נשמר על השורה (bankCardIds). אם בחודש מסוים הוא חסר, השורה נמצאת לפי הסדרה או השם.
+// כרטיס שהמשתמש בחר עבורו "בלי שיוך" נשמר ב-settings.bankbox.ignoredCards, ולא מוצע שוב.
+
+function isLinkedTo(row, cardId) {
+    return row.type === 'variable' && (row.bankCardIds || []).includes(cardId);
+}
+
+function isSameRow(a, b) {
+    return (!!a.recurringId && a.recurringId === b.recurringId) || normalizeBankText(a.description) === normalizeBankText(b.description);
+}
+
+function isCardIgnored(cardId) {
+    return ((getBankboxSettings() || {}).ignoredCards || []).includes(cardId);
+}
+
+// השורה שמשויכת לכרטיס: בחודש הנוכחי, ואם אין - בחודשים הבאים, ואחר כך בחודש האחרון שעבר
+function findCardLink(cardId) {
+    if (isCardIgnored(cardId)) return null;
+    const now = getCurrentMonthKey();
+    const months = getExistingMonths();
+    const order = [...months.filter(key => key >= now).sort(), ...months.filter(key => key < now).sort().reverse()];
+    for (const monthKey of order) {
+        const row = (allData[monthKey].expenses || []).find(t => isLinkedTo(t, cardId));
+        if (row) return { monthKey, row };
+    }
+    return null;
+}
+
+// השורה של הכרטיס בחודש מסוים: לפי השיוך, ואם אין - לפי סדרה או שם זהה
+function findCardRow(cardId, monthKey, link = findCardLink(cardId)) {
+    if (!link || !allData[monthKey]) return null;
+    const rows = (allData[monthKey].expenses || []).filter(t => t.type === 'variable');
+    return rows.find(t => isLinkedTo(t, cardId))
+        || (link.row.recurringId ? rows.find(t => t.recurringId === link.row.recurringId) : null)
+        || rows.find(t => isSameRow(t, link.row))
+        || null;
+}
+
+// איזו חברת אשראי מוזכרת בשם של שורה. רק מילה שלמה (גם עם אות שימוש), כדי ש"מיכאל" לא ייחשב ל"כאל"
+function rowProviderOf(row) {
+    const text = ` ${normalizeBankText(row.description)} `;
+    if (/ (מקס סטוק|max stock) /.test(text)) return null; // חנות, לא חברת האשראי
+    return Object.keys(CARD_SETTLEMENT_KEYWORDS).find(provider => CARD_SETTLEMENT_KEYWORDS[provider]
+        .some(word => new RegExp(` [הלבמוש]?${normalizeBankText(word)} `).test(text))) || null;
+}
+
+// השורות שאפשר לשייך: החודש הנוכחי, ושורות אשראי שקיימות רק בחודשים הבאים
+function linkableRows() {
+    const now = getCurrentMonthKey();
+    const result = [];
+    getExistingMonths().filter(key => key >= now).sort().forEach(monthKey => {
+        (allData[monthKey].expenses || []).forEach(row => {
+            if (row.type === 'loan' || row.bankImmediate) return;
+            if (monthKey !== now && ((row.type !== 'variable' && !rowProviderOf(row)) || result.some(r => isSameRow(r.row, row)))) return;
+            result.push({ monthKey, row });
+        });
+    });
+    return result;
+}
+
+// הצעה לשיוך של כרטיס לא משויך: לפי 4 ספרות, ואם אין - לפי שם החברה. רק כשיש תשובה אחת ברורה
+function suggestCardRow(card, candidates) {
+    // שיוך לכרטיס שכבר לא קיים ב-BankBox (למשל אחרי חיבור מחדש) לא תופס את השורה
+    const known = ((bankbox.summary && bankbox.summary.cards) || []).map(c => c.id);
+    const free = candidates.filter(({ row }) => !(row.bankCardIds || []).some(id => known.includes(id)));
+    const cardRowsFirst = matches => {
+        const variable = matches.filter(({ row }) => row.type === 'variable');
+        return variable.length ? variable : matches;
+    };
+    const digits = row => String(row.description).match(/\d{4,}/g) || [];
+    if (card.last4) {
+        const byDigits = cardRowsFirst(free.filter(({ row }) => digits(row).includes(card.last4)));
+        if (byDigits.length) return byDigits[0];
+    }
+    // שורה עם 4 ספרות אחרות שייכת לכרטיס אחר
+    const byProvider = cardRowsFirst(free.filter(({ row }) => rowProviderOf(row) === card.provider && !digits(row).length));
+    if (byProvider.length <= 1) return byProvider[0] || null;
+    // כמה שורות של אותה חברה: לפי מילים משותפות עם שם הכרטיס ב-BankBox
+    const words = text => normalizeBankText(text).split(' ').filter(word => word.length > 2);
+    const cardWords = words(card.name);
+    const scored = byProvider.map(match => ({ match, score: words(match.row.description).filter(word => cardWords.includes(word)).length }))
+        .sort((a, b) => b.score - a.score);
+    return scored[0].score > scored[1].score ? scored[0].match : null;
+}
+
+// משייך כרטיס לשורה, בחודש שלה ובאותה שורה בחודשים הבאים. target ריק = בלי שיוך. חודשים שעברו לא משתנים.
+function setCardRow(cardId, target) {
+    getExistingMonths().filter(key => key >= getCurrentMonthKey()).forEach(monthKey => {
+        const rows = (allData[monthKey].expenses || []).filter(t => t.type !== 'loan' && !t.bankImmediate);
+        rows.filter(t => (t.bankCardIds || []).includes(cardId)).forEach(t => {
+            t.bankCardIds = t.bankCardIds.filter(id => id !== cardId);
+            if (t.bankCardIds.length === 0) delete t.bankCardIds;
+        });
+        if (!target || monthKey < target.monthKey) return;
+        const row = monthKey === target.monthKey ? target.row
+            : (target.row.recurringId && rows.find(t => t.recurringId === target.row.recurringId)) || rows.find(t => isSameRow(t, target.row));
+        if (!row) return;
+        row.type = 'variable';
+        if (row.seriesTemplate) row.seriesTemplate.type = 'variable';
+        row.bankCardIds = [...(row.bankCardIds || []), cardId];
+    });
+    const settings = allData.settings.bankbox;
+    const ignored = (settings.ignoredCards || []).filter(id => id !== cardId);
+    if (!target) ignored.push(cardId);
+    if (ignored.length) settings.ignoredCards = ignored;
+    else delete settings.ignoredCards;
+}
+
+function cardLabel(card) {
+    return `${card.name || BANK_PROVIDER_NAMES[card.provider] || card.provider}${card.last4 ? ` (${card.last4})` : ''}`;
 }
 
 // ---------- חיובי אשראי: רגיל ומיידי ----------
@@ -320,9 +438,19 @@ function buildBankProposals(summary) {
 
     // 2. כרטיסי אשראי (שורות שמשויכות לכרטיס ב-BankBox)
     const expenses = month.expenses || [];
-    const linkedRows = expenses.filter(row => row.type === 'variable' && Array.isArray(row.bankCardIds) && row.bankCardIds.length > 0)
-        .map(row => ({ row, linked: cards.filter(card => row.bankCardIds.includes(card.id)) }))
+    const links = new Map(cards.map(card => [card.id, findCardLink(card.id)]));
+    const rowOf = (card, key) => findCardRow(card.id, key, links.get(card.id));
+    const linkedRows = expenses.map(row => ({ row, linked: cards.filter(card => rowOf(card, monthKey) === row) }))
         .filter(({ linked }) => linked.length > 0);
+
+    // כרטיס עם חיוב קרוב שלא משויך: מציעים שורה מתאימה, או מסבירים למה הוא לא מתעדכן
+    const candidates = linkableRows();
+    cards.filter(card => !links.get(card.id) && !isCardIgnored(card.id)
+        && (card.upcomingCharges || []).some(c => typeof c.date === 'string' && c.date.slice(0, 7) >= monthKey && c.amount > 0)).forEach(card => {
+        const match = suggestCardRow(card, candidates);
+        if (match) proposals.push({ key: `link:${card.id}`, kind: 'link', card, monthKey: match.monthKey, rowId: match.row.id });
+        else notes.push(`הכרטיס ${cardLabel(card)} לא משויך לשורה, ולכן הסכום שלו לא מתעדכן. אפשר לשייך אותו בתפריט ⋯ ← חיבור ל-BankBox.`);
+    });
     const immediates = cards.flatMap(card => immediateChargesOf(card, transactions, monthKey));
 
     // 2א. חיובי אשראי שכבר ירדו מהעו"ש. תנועה שכבר סימנה שורה לא מוצעת שוב לשורה אחרת.
@@ -378,30 +506,41 @@ function buildBankProposals(summary) {
             from: targetRow.amount, to: amount, date, estimated, credit: Math.max(0, -total)
         });
     };
-    linkedRows.forEach(({ row, linked }) => {
-        const estimated = linked.some(card => card.estimated);
-        const byMonth = {};
-        linked.flatMap(regularChargesOf).filter(c => c.date.slice(0, 7) >= monthKey).forEach(c => {
-            (byMonth[c.date.slice(0, 7)] = byMonth[c.date.slice(0, 7)] || []).push(c);
+    const byTarget = {}; // לכל חודש: כל שורה, והחיובים של הכרטיסים שלה
+    cards.filter(card => links.get(card.id)).forEach(card => {
+        const rowName = links.get(card.id).row.description;
+        regularChargesOf(card).filter(c => c.date.slice(0, 7) >= monthKey).forEach(c => {
+            const targetKey = c.date.slice(0, 7);
+            if (!allData[targetKey]) { missingMonths.add(targetKey); return; }
+            const row = rowOf(card, targetKey);
+            if (!row) {
+                const text = `אין ב${getMonthName(targetKey)} שורת כרטיס אשראי בשם "${rowName}", ולכן החיוב שלה לא מוצע.`;
+                if (c.amount > 0 && !notes.includes(text)) notes.push(text);
+                return;
+            }
+            const groups = byTarget[targetKey] = byTarget[targetKey] || new Map();
+            const group = groups.get(row) || { charges: [], estimated: false };
+            group.charges.push(c);
+            group.estimated = group.estimated || !!card.estimated;
+            groups.set(row, group);
         });
-        Object.keys(byMonth).sort().forEach(targetKey => {
-            const target = allData[targetKey];
-            if (!target) { missingMonths.add(targetKey); return; }
-            const charges = byMonth[targetKey];
-            proposeAmount(targetKey, findCardRowInMonth(target, row), safeCalc(charges.reduce((sum, c) => sum + c.amount, 0)), charges.map(c => c.date).sort()[0], estimated);
-        });
+    });
+    Object.keys(byTarget).sort().forEach(targetKey => byTarget[targetKey].forEach(({ charges, estimated }, row) => {
+        proposeAmount(targetKey, row, safeCalc(charges.reduce((sum, c) => sum + c.amount, 0)), charges.map(c => c.date).sort()[0], estimated);
+    }));
 
-        immediates.filter(c => c.upcoming && linked.some(card => card.id === c.cardId) && c.date.slice(0, 7) >= monthKey).forEach(c => {
+    cards.filter(card => links.get(card.id)).forEach(card => {
+        immediates.filter(c => c.upcoming && c.cardId === card.id && c.date.slice(0, 7) >= monthKey).forEach(c => {
             const targetKey = c.date.slice(0, 7);
             const target = allData[targetKey];
             if (!target) { missingMonths.add(targetKey); return; }
             const existing = (target.expenses || []).find(t => t.bankImmediate && t.bankImmediate.cardId === c.cardId && t.bankImmediate.date === c.date);
-            if (existing) { proposeAmount(targetKey, existing, c.amount, c.date, estimated); return; }
+            if (existing) { proposeAmount(targetKey, existing, c.amount, c.date, card.estimated); return; }
             // כבר ירד היום מהעו"ש - אין מה להוסיף
             if (c.amount <= 0 || immediateSettlements.some(({ charge }) => charge.provider === c.provider && charge.date === c.date)) return;
             proposals.push({
                 key: `immediate:${c.cardId}:${c.date}`, kind: 'immediate', monthKey: targetKey, cardId: c.cardId,
-                description: `חיוב מיידי · ${row.description}`, to: c.amount, date: c.date, estimated
+                description: `חיוב מיידי · ${links.get(card.id).row.description}`, to: c.amount, date: c.date, estimated: card.estimated
             });
         });
     });
@@ -440,16 +579,6 @@ function buildBankProposals(summary) {
     return { proposals, note: notes.join(' ') };
 }
 
-// השורה של אותו כרטיס בחודש אחר: לפי השיוך לכרטיס, ואם אין - לפי סדרה או שם זהה
-function findCardRowInMonth(target, row) {
-    const rows = (target.expenses || []).filter(t => t.type === 'variable');
-    if (target === allData[getCurrentMonthKey()]) return rows.find(t => t.id === row.id) || null;
-    return rows.find(t => (t.bankCardIds || []).some(id => row.bankCardIds.includes(id)))
-        || (row.recurringId ? rows.find(t => t.recurringId === row.recurringId) : null)
-        || rows.find(t => t.description === row.description)
-        || null;
-}
-
 function refreshBankProposals() {
     const result = buildBankProposals(bankbox.summary);
     bankbox.proposals = result.proposals;
@@ -471,6 +600,9 @@ function applyBankProposals(keys) {
             month.balance = p.to;
             if (currentMonth === monthKey) document.getElementById('currentBalanceInput').value = p.to;
             allData.settings.bankbox.appliedBalance = { month: monthKey, value: p.to, at: p.at };
+        } else if (p.kind === 'link') {
+            const row = ((allData[p.monthKey] || {}).expenses || []).find(t => t.id === p.rowId);
+            if (row) setCardRow(p.card.id, { monthKey: p.monthKey, row });
         } else if (p.kind === 'card-amount') {
             const target = allData[p.monthKey] || month;
             const row = (target.expenses || []).find(t => t.id === p.rowId);
@@ -568,6 +700,14 @@ function describeProposal(p) {
     if (p.kind === 'balance') {
         return { title: 'עו״ש עכשיו', detail: `${formatMoney(p.from)} ← ${formatMoney(p.to)}`, note: p.at ? `לפי הבנק, ${formatBankTime(p.at)}` : '' };
     }
+    if (p.kind === 'link') {
+        const target = ((allData[p.monthKey] || {}).expenses || []).find(t => t.id === p.rowId) || {};
+        return {
+            title: `שיוך הכרטיס ${cardLabel(p.card)}`,
+            detail: `לשורה "${target.description || ''}"${p.monthKey !== getCurrentMonthKey() ? ` · ${getMonthName(p.monthKey)}` : ''}`,
+            note: `אחרי האישור יוצעו הסכומים של הכרטיס${target.type !== 'variable' ? ' · השורה תהפוך לסוג "כרטיס אשראי"' : ''}`
+        };
+    }
     const row = (month[p.list || 'expenses'] || []).find(t => t.id === p.rowId);
     const name = row ? row.description : '';
     if (p.kind === 'card-amount') {
@@ -600,7 +740,7 @@ function openBankReview() {
     const container = document.getElementById('bankReviewList');
     const groups = [
         { title: 'עו״ש', kinds: ['balance'] },
-        { title: 'כרטיסי אשראי', kinds: ['card-amount', 'immediate'] },
+        { title: 'כרטיסי אשראי', kinds: ['link', 'card-amount', 'immediate'] },
         { title: 'עבר בבנק', kinds: ['pass'] }
     ];
     container.innerHTML = bankbox.note ? `<p class="bank-hint">${sanitizeHTML(bankbox.note)}</p>` : '';
@@ -646,9 +786,11 @@ function closeBankReview() {
 function confirmBankReview() {
     const keys = [...document.querySelectorAll('#bankReviewList input[type="checkbox"]:checked')].map(el => el.dataset.key);
     closeBankReview();
+    const linked = bankbox.proposals.some(p => p.kind === 'link' && keys.includes(p.key));
     applyBankProposals(keys);
     refreshBankProposals();
     renderBankStatus();
+    if (linked && bankbox.proposals.length > 0) openBankReview(); // אחרי שיוך יש סכומים חדשים לאשר
 }
 
 // ---------- הגדרות החיבור ----------
@@ -715,48 +857,52 @@ async function disconnectBankbox() {
     render();
 }
 
-// שיוך שורות אשראי במצפן (בחודש הנוכחי) לכרטיסים ב-BankBox
+// שיוך שורות במצפן לכרטיסים ב-BankBox
 function renderBankCardLinks() {
     const container = document.getElementById('bankCardLinks');
     const cards = (bankbox.summary && bankbox.summary.cards) || [];
-    const month = allData[getCurrentMonthKey()];
-    const rows = month ? (month.expenses || []).filter(t => t.type === 'variable') : [];
+    const now = getCurrentMonthKey();
+    const candidates = linkableRows();
     container.innerHTML = '';
     document.getElementById('bankCardLinksSection').classList.toggle('hidden', cards.length === 0);
     if (cards.length === 0) return;
 
+    const groups = [
+        { title: 'כרטיסי אשראי', rows: candidates.filter(c => c.row.type === 'variable') },
+        { title: 'הוצאות אחרות (יהפכו לסוג "כרטיס אשראי")', rows: candidates.filter(c => c.row.type !== 'variable') }
+    ].filter(group => group.rows.length > 0);
+
     cards.forEach(card => {
-        const linkedRow = rows.find(r => (r.bankCardIds || []).includes(card.id));
-        const suggested = !linkedRow && card.last4 ? rows.find(r => !(r.bankCardIds || []).length && String(r.description).includes(card.last4)) : null;
+        const link = findCardLink(card.id);
+        const linkedRow = link && (findCardRow(card.id, now, link) || (link.monthKey > now ? link.row : null));
+        const suggestion = link || isCardIgnored(card.id) ? null : suggestCardRow(card, candidates);
+        const selected = linkedRow || (suggestion && suggestion.row);
         const wrapper = document.createElement('div');
         wrapper.className = 'bank-card-link';
-        const options = ['<option value="">— בלי שיוך —</option>']
-            .concat(rows.map(r => `<option value="${sanitizeHTML(r.id)}" ${(linkedRow || suggested) && (linkedRow || suggested).id === r.id ? 'selected' : ''}>${sanitizeHTML(r.description)}</option>`));
+        const options = groups.map(group => `<optgroup label="${sanitizeHTML(group.title)}">${group.rows.map(({ monthKey, row }) =>
+            `<option value="${sanitizeHTML(row.id)}" ${row === selected ? 'selected' : ''}>${sanitizeHTML(row.description)}${monthKey !== now ? ` · מ${getMonthName(monthKey)}` : ''}</option>`).join('')}</optgroup>`).join('');
         wrapper.innerHTML = `
             <div class="bank-card-name">${sanitizeHTML(card.name || BANK_PROVIDER_NAMES[card.provider] || card.provider)}
                 <span class="bank-card-meta" dir="ltr">${card.last4 ? '••' + sanitizeHTML(card.last4) : ''}</span>
                 ${!card.nextChargeDate && !(card.upcomingCharges || []).length ? '<span class="bank-card-meta">· אין חיוב קרוב</span>' : ''}
-                ${suggested ? '<span class="auto-chip">הצעה</span>' : ''}
+                ${suggestion ? '<span class="auto-chip">הצעה</span>' : (selected ? '' : '<span class="bank-card-meta">· לא משויך</span>')}
             </div>
-            <select class="form-input bank-card-select" data-card-id="${sanitizeHTML(card.id)}" aria-label="שורת אשראי במצפן">${options.join('')}</select>`;
+            <select class="form-input bank-card-select" data-card-id="${sanitizeHTML(card.id)}" data-linked-row="${linkedRow ? sanitizeHTML(linkedRow.id) : ''}" aria-label="שורת אשראי במצפן"><option value="">— בלי שיוך —</option>${options}</select>`;
         container.appendChild(wrapper);
     });
-    if (rows.length === 0) {
-        container.insertAdjacentHTML('beforeend', '<p class="bank-hint">אין בחודש הנוכחי שורות מסוג "כרטיס אשראי" לשייך.</p>');
+    if (candidates.length === 0) {
+        container.insertAdjacentHTML('beforeend', '<p class="bank-hint">אין במצפן הוצאות שאפשר לשייך.</p>');
     }
 }
 
 function saveBankCardLinks() {
-    const month = allData[getCurrentMonthKey()];
-    if (!month) return;
+    const candidates = linkableRows();
     saveStateForUndo();
-    const rows = (month.expenses || []).filter(t => t.type === 'variable');
-    rows.forEach(r => { r.bankCardIds = []; });
     document.querySelectorAll('#bankCardLinks .bank-card-select').forEach(select => {
-        const row = rows.find(r => r.id === select.value);
-        if (row) row.bankCardIds.push(select.dataset.cardId);
+        const { cardId, linkedRow } = select.dataset;
+        if (select.value === linkedRow && (linkedRow || isCardIgnored(cardId))) return; // לא השתנה
+        setCardRow(cardId, candidates.find(c => c.row.id === select.value) || null);
     });
-    rows.forEach(r => { if (r.bankCardIds.length === 0) delete r.bankCardIds; });
     saveData();
     refreshBankProposals();
     render();

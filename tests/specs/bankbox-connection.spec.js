@@ -1,6 +1,6 @@
 // Connecting to BankBox, errors, when a sync happens, linking cards.
 import { test, expect } from '../support/fixtures.js';
-import { BANK_TOKEN, BANK_URL, CURRENT, baseData, bankCard, card } from '../support/data.js';
+import { BANK_TOKEN, BANK_URL, CURRENT, NEXT, baseData, bankCard, card } from '../support/data.js';
 
 async function openSettings(device) {
     await device.menu(/חיבור ל-BankBox/);
@@ -130,5 +130,7 @@ test('card links: a suggestion by last 4 digits, saved only when asked', async (
 
     await device.page.locator('.bank-links-save').click();
     data[CURRENT].expenses[1].bankCardIds = ['card-1'];
+    data[NEXT].expenses[1].bankCardIds = ['card-1']; // the same row in the month that already exists
+    data.settings.bankbox.ignoredCards = ['card-2']; // saved as "no link", so it is not offered again
     expect(await device.data()).toEqual(data);
 });
