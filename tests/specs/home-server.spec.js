@@ -176,7 +176,6 @@ test('the app in the browser: sync, backup and load, with the browser talking on
         return { context, page };
     };
     const data = baseData();
-    data.settings.bankbox.baseUrl = APP; // BankBox is reached through the app's own address
 
     const first = await open();
     await first.page.goto(`${APP}/version.js`);
@@ -186,6 +185,22 @@ test('the app in the browser: sync, backup and load, with the browser talking on
     await first.page.goto(APP);
     await expect(first.page.locator('#bankStatusLine')).toContainText('נתוני בנק');
     expect(await first.page.evaluate(() => bankbox.proposals.map(p => [p.key, p.to]))).toEqual([['balance', 2345]]);
+    await first.page.locator('#mainMenuBtn').click();
+    await expect(first.page.locator('#appHost')).toHaveText('השרת הפרטי');
+    await first.page.locator('#mainMenuSheet').getByRole('button', { name: /חיבור ל-BankBox/ }).click();
+    await expect(first.page.locator('#bankUrlInput')).toBeHidden(); // only the key is asked for
+    await first.page.locator('#bankTokenInput').fill(BANK_TOKEN);
+    await first.page.locator('#bankSaveBtn').click();
+    await expect(first.page.locator('#bankSettingsStatus')).toContainText('מחובר ✓');
+    await first.page.evaluate(() => closeBankSettings());
+
+    bank.redirect = '/moved'; // BankBox gives no valid answer
+    await first.page.locator('#bankStatusLine').click();
+    await expect(first.page.locator('#confirmModalText')).toContainText('BankBox לא עונה');
+    await first.page.evaluate(() => closeConfirmModal());
+    bank.redirect = null;
+
+    // The saved BankBox address is not replaced (checked on the second device), so the backup still fits Vercel
     await first.page.locator('#backupBtn').click();
     await expect(first.page.locator('#backupBtn')).toHaveAttribute('data-state', 'saved');
     await first.context.close();
