@@ -26,6 +26,14 @@ test('connecting changes only the connection settings', async ({ device, bank })
     expect(await device.data()).toEqual(baseData());
 });
 
+test('outside the private server the address is asked for, and About names the host', async ({ device }) => {
+    await device.open(disconnected());
+    await openSettings(device);
+    await expect(device.page.locator('#bankUrlInput')).toBeVisible();
+    await expect(device.page.locator('#bankPrivateServerHint')).toBeHidden();
+    await expect(device.page.locator('#appHost')).toHaveText('localhost');
+});
+
 test('the request: read-only, asks from 10 days before the month, with the token in the header only', async ({ device, bank }) => {
     await device.open(baseData());
     expect(bank.requests).toHaveLength(1);

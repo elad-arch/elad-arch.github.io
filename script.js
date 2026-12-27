@@ -2691,6 +2691,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setupBankbox();
     renderTodayDate();
     document.getElementById('appVersion').textContent = typeof APP_VERSION === 'string' ? APP_VERSION : '';
+    document.getElementById('appHost').textContent = privateServerUrl() ? 'השרת הפרטי' : (/\.vercel\.app$/.test(location.hostname) ? 'Vercel' : location.hostname);
     renderSwVersion();
     initStorage();
     document.body.classList.remove('preload');

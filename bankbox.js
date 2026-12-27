@@ -44,6 +44,7 @@ const BANKBOX_ERROR_TEXTS = {
     invalid_token: 'מפתח הגישה לא תקין או שבוטל. אפשר ליצור מפתח חדש ב-BankBox.',
     origin_not_allowed: 'BankBox לא מאשר את כתובת המצפן. צריך להוסיף אותה ל-MAZPEN_ORIGINS בשרת.',
     version: 'גרסת ה-API של BankBox לא נתמכת.',
+    unreachable: 'המצפן עובד, אבל BankBox לא עונה. כדאי לבדוק שהוא פועל בשרת, ולנסות שוב בעוד רגע.',
     http: 'BankBox החזיר שגיאה. כדאי לנסות שוב מאוחר יותר.',
     bad_url: 'הכתובת צריכה להתחיל ב-https:// (למשל https://bankbox.xxxx.ts.net).',
     not_tsnet: 'הכתובת צריכה להיות כתובת ה-Tailscale של BankBox, שמסתיימת ב-ts.net (למשל https://bankbox.xxxx.ts.net). כתובת IP או שם קצר לא יעבדו.',
@@ -54,9 +55,20 @@ function getBankboxSettings() {
     return (allData.settings && allData.settings.bankbox) || null;
 }
 
+// על השרת הפרטי (server/) הבקשות ל-BankBox עוברות דרך הכתובת של המצפן עצמו, ולכן אין צורך להזין כתובת
+function privateServerUrl() {
+    return location.protocol === 'https:' && /\.ts\.net$/i.test(location.hostname) ? location.origin : null;
+}
+
+// הכתובת והמפתח שמשתמשים בהם בפועל. הכתובת השמורה לא משתנה, כי הגיבוי משותף גם לאתר ב-Vercel.
+function getBankboxConnection() {
+    const cfg = getBankboxSettings() || {};
+    return { baseUrl: privateServerUrl() || cfg.baseUrl, token: cfg.token };
+}
+
 function isBankboxConfigured() {
-    const cfg = getBankboxSettings();
-    return !!(cfg && cfg.baseUrl && cfg.token);
+    const cfg = getBankboxConnection();
+    return !!(cfg.baseUrl && cfg.token);
 }
 
 // מחזיר { url } או { error }. מקבל גם כתובת שהודבקה עם נתיב (למשל ‎/settings) ומשאיר רק את הבסיס.
@@ -118,6 +130,7 @@ async function fetchBankboxSummary(cfg) {
     }
     if (response.status === 401) return { ok: false, error: 'invalid_token' };
     if (response.status === 403) return { ok: false, error: 'origin_not_allowed' };
+    if (response.status === 502 && cfg.baseUrl === privateServerUrl()) return { ok: false, error: 'unreachable' };
     if (!response.ok) return { ok: false, error: 'http' };
     let data;
     try { data = await response.json(); } catch (e) { return { ok: false, error: 'http' }; }
@@ -130,7 +143,7 @@ async function syncBankbox({ manual = false } = {}) {
     if (!isBankboxConfigured() || bankbox.fetching) return;
     bankbox.fetching = true;
     renderBankStatus();
-    const result = await fetchBankboxSummary(getBankboxSettings());
+    const result = await fetchBankboxSummary(getBankboxConnection());
     bankbox.fetching = false;
     if (result.ok) {
         bankbox.summary = result.data;
@@ -144,7 +157,7 @@ async function syncBankbox({ manual = false } = {}) {
 
     if (manual) {
         if (!result.ok) {
-            openConfirmModal('שגיאה', sanitizeHTML(bankboxErrorText(result, getBankboxSettings().baseUrl)).replace(/\n/g, '<br>'), closeConfirmModal);
+            openConfirmModal('שגיאה', sanitizeHTML(bankboxErrorText(result, getBankboxConnection().baseUrl)).replace(/\n/g, '<br>'), closeConfirmModal);
         } else if (bankbox.proposals.length > 0) {
             openBankReview();
         } else {
@@ -798,6 +811,8 @@ function confirmBankReview() {
 function openBankSettings() {
     const cfg = getBankboxSettings() || {};
     document.getElementById('bankUrlInput').value = cfg.baseUrl || '';
+    document.getElementById('bankUrlGroup').classList.toggle('hidden', !!privateServerUrl());
+    document.getElementById('bankPrivateServerHint').classList.toggle('hidden', !privateServerUrl());
     document.getElementById('bankTokenInput').value = '';
     document.getElementById('bankTokenInput').placeholder = cfg.token ? '•••••••• (שמור. להחלפה: להדביק מפתח חדש)' : 'bbx_...';
     document.getElementById('bankSettingsError').textContent = '';
@@ -813,7 +828,8 @@ function closeBankSettings() {
 async function saveBankSettings() {
     const errorEl = document.getElementById('bankSettingsError');
     const btn = document.getElementById('bankSaveBtn');
-    const parsed = parseBankboxUrl(document.getElementById('bankUrlInput').value);
+    const ownUrl = privateServerUrl();
+    const parsed = ownUrl ? { url: ownUrl } : parseBankboxUrl(document.getElementById('bankUrlInput').value);
     const baseUrl = parsed.url;
     const existing = getBankboxSettings() || {};
     const token = document.getElementById('bankTokenInput').value.trim() || existing.token;
@@ -829,7 +845,7 @@ async function saveBankSettings() {
         return;
     }
     saveStateForUndo();
-    allData.settings.bankbox = { ...existing, baseUrl, token };
+    allData.settings.bankbox = ownUrl ? { ...existing, token } : { ...existing, baseUrl, token };
     bankbox.summary = result.data;
     bankbox.fetchedAt = Date.now();
     bankbox.error = null;

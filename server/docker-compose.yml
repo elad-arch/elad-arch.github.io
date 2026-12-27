@@ -1,0 +1,46 @@
+# The app and its own Tailscale address. No port is opened on the server or the home network.
+name: mazpen
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    container_name: mazpen-tailscale
+    hostname: mazpen            # https://mazpen.<tailnet>.ts.net
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_AUTH_ONCE: "true"      # the key is needed only the first time
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./tailscale:/config:ro
+    networks: [bankbox]         # reaches BankBox as http://bankbox:8080
+
+  app:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    container_name: mazpen
+    restart: unless-stopped
+    network_mode: service:tailscale   # shares its network, so Tailscale finds the app on 127.0.0.1
+    depends_on: [tailscale]
+    environment:
+      JSONBIN_MASTER_KEY: ${JSONBIN_MASTER_KEY:-}
+      JSONBIN_BIN_ID: ${JSONBIN_BIN_ID:-}
+      BANKBOX_URL: http://bankbox:8080
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "3" }
+
+volumes:
+  tailscale-state:
+
+networks:
+  bankbox:
+    name: bankbox_default       # created by BankBox's own docker compose
+    external: true
