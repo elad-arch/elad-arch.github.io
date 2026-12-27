@@ -1,0 +1,14 @@
+{
+  "name": "mazpen-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "npm ci && playwright install chromium",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "chart.js": "4.6.4",
+    "crypto-js": "4.2.0"
+  }
+}

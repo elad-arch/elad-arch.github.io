@@ -63,12 +63,22 @@ JavaScript רגיל, בלי build. כל הקבצים מוגשים כמו שהם.
 - **בעיה מוכרת – iCloud Private Relay:** ב-Safari הוא חוסם את הפנייה מהדף ל-`ts.net` (השגיאה `TypeError: Load failed`, והשרת לא מקבל כלום). הפתרון: ב-Safari לוחצים aA ← Show IP Address לאתר המצפן.
 
 ## בדיקות
-עדיין אין בריפו חבילת בדיקות. הבדיקות שהורצו בעבר ישבו בתיקייה זמנית ונמחקו. **משימה פתוחה:** לבנות אותן מחדש בתיקיית `tests/`. השיטה שעבדה:
-- **שרת:** שרת סטטי מקומי שמגיש את הריפו, ומריץ את `api/data.js` מול JSONbin מדומה.
-- **דפדפן:** Playwright (Chromium), עם `timezoneId: 'Asia/Jerusalem'` ושעון קבוע (`page.clock`).
-- **הסיפריות מה-CDN** (crypto-js, chart.js) מוגשות מקבצים מקומיים דרך `route`.
-- **BankBox מדומה:** `route` על `https://bankbox.test-tailnet.ts.net/**`, שמחזיר את מבנה ה-summary עם נתונים מומצאים, כולל שגיאות 401/403, חסימת רשת ו-CORS.
-- **מה לכסות:**
+הבדיקות יושבות ב-`tests/` (Playwright). ה-`package.json` נמצא שם ולא בשורש, כדי ש-Vercel ימשיך לפרוס את האתר בלי build.
+
+```
+cd tests
+npm run setup   # פעם אחת: התקנה והורדת Chromium
+npm test        # כל הבדיקות
+npm test -- specs/bankbox-proposals.spec.js   # קובץ אחד
+```
+
+- **שרת:** `support/server.js` מגיש את הריפו, ומריץ את `api/data.js` האמיתי מול JSONbin מדומה.
+- **דפדפן:** `support/fixtures.js` – Chromium, `timezoneId: 'Asia/Jerusalem'` ושעון קבוע (15/3/2026). `device` הוא מכשיר אחד, ו-`newDevice()` יוצר מכשיר נוסף.
+- **הספריות מה-CDN** (crypto-js, chart.js) מוגשות מ-`node_modules`. כל פנייה אחרת החוצה מכשילה את הבדיקה.
+- **BankBox מדומה:** `bank` – משנים את `summary`, `status` או `mode` (`network` / `cors`) לפני פתיחת האפליקציה.
+- **נתונים:** `support/data.js`, מומצאים בלבד. `device.data()` מפענח את מה ששמור במכשיר בלי להסתמך על קוד ההצפנה של האפליקציה.
+- **שינוי בהתנהגות** מגיע עם בדיקה שמכסה אותו.
+- **מה מכוסה:**
   - כלום לא משתנה לפני אישור.
   - אישור חלקי וביטול פעולה.
   - חודשים אחרים לא מושפעים.
