@@ -1173,6 +1173,9 @@ function applyTheme(theme) {
     document.body.setAttribute('data-theme', resolved);
     // גם על <html>, כדי שרקע העמוד כולו (מאחורי חלונות ובקצוות הגלילה) יהיה בצבע הנכון
     document.documentElement.setAttribute('data-theme', resolved);
+    // צבע הסרגל העליון של הטלפון, כמו רקע הכותרת
+    const barColor = getComputedStyle(document.documentElement).getPropertyValue('--bg-gradient-start').trim();
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', barColor);
     updateThemeButton(theme);
 }
 
